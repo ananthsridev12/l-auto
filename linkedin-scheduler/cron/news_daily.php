@@ -13,11 +13,15 @@
 //
 // The LinkedIn side (news_auto_enabled) and the Blog side
 // (news_auto_blog_enabled) are independent toggles/caps — a workspace
-// can run either, both, or neither. Both only ever create a 'draft'
-// row for review; neither one schedules or publishes anything. A blog
-// draft flows into the existing Grav auto-publish cron
-// (auto_publish_blog.php) only once a human schedules it from Blog
-// Studio, same as a manually-written blog post.
+// can run either, both, or neither. The LinkedIn side only ever
+// creates a 'draft' row for review. The Blog side does too, UNLESS
+// news_auto_blog_publish (migration 0033) is also on — an opt-in,
+// default-off escalation that schedules the new draft for right now
+// instead of leaving it for review, so cron/auto_publish_blog.php
+// (already running on its own schedule) picks it up and actually
+// publishes it with no human step at all. Scheduling rather than
+// publishing directly here reuses that cron's own stale-guard and
+// failure handling instead of duplicating it.
 
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/helpers.php';
@@ -35,7 +39,7 @@ require_once __DIR__ . '/../includes/news_fetch.php';
 // One pass per workspace with either auto-drafting toggle on — each
 // workspace has its own topics, trusted sources, knowledge, and caps.
 $workspaces = db()->query(
-    'SELECT id, user_id, name, news_auto_enabled, news_drafts_per_day, news_auto_blog_enabled, news_blog_drafts_per_day
+    'SELECT id, user_id, name, news_auto_enabled, news_drafts_per_day, news_auto_blog_enabled, news_blog_drafts_per_day, news_auto_blog_publish
      FROM workspaces WHERE news_auto_enabled = 1 OR news_auto_blog_enabled = 1'
 )->fetchAll();
 
@@ -91,7 +95,12 @@ foreach ($workspaces as $w) {
             foreach (news_pick_items_for_drafts($userId, $wantedBlog, $wsId, 'blog') as $item) {
                 try {
                     $blogPostId = news_generate_blog_draft($userId, $item, $aiConfig);
-                    echo "{$tag} Blog draft #{$blogPostId} from \"{$item['title']}\"\n";
+                    if (!empty($w['news_auto_blog_publish'])) {
+                        set_blog_post_schedule($userId, $blogPostId, date('Y-m-d H:i:s'));
+                        echo "{$tag} Blog draft #{$blogPostId} from \"{$item['title']}\" — scheduled for immediate auto-publish\n";
+                    } else {
+                        echo "{$tag} Blog draft #{$blogPostId} from \"{$item['title']}\"\n";
+                    }
                 } catch (Throwable $e) {
                     echo "{$tag} Blog generation failed for \"{$item['title']}\": {$e->getMessage()}\n";
                 }

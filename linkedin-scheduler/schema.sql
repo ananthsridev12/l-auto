@@ -1250,3 +1250,7 @@ ALTER TABLE posts MODIFY COLUMN format ENUM('Single Image','Carousel','Text Post
 ALTER TABLE posts
   ADD COLUMN video_filename VARCHAR(255) NULL AFTER li_post_urn,
   ADD COLUMN video_filepath VARCHAR(500) NULL AFTER video_filename;
+
+-- Opt-in auto-publish for the daily auto-blog draft generator — see
+-- migrations/0033_auto_blog_publish.sql for the full rationale.
+ALTER TABLE workspaces ADD COLUMN news_auto_blog_publish TINYINT(1) NOT NULL DEFAULT 0;

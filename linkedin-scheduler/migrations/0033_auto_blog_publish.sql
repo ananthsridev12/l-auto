@@ -1,0 +1,17 @@
+-- Opt-in auto-publish for the daily News Studio -> Blog Studio draft
+-- generator (news_auto_blog_enabled, migration 0026). Previously that
+-- toggle only ever created a Draft — this lets a workspace skip the
+-- manual "review then Publish/Schedule" step entirely and have each
+-- day's auto-generated post go straight out. Default 0 (off): an
+-- unreviewed AI blog post going live automatically is a real content-
+-- risk decision a workspace should opt into deliberately, same
+-- "new/unverified capability defaults off" precedent as posts.format's
+-- 'Video Post'/'Poll'.
+--
+-- Implemented by scheduling the draft for right now (set_blog_post_schedule)
+-- rather than publishing it directly from the generator — the existing
+-- cron/auto_publish_blog.php (status='scheduled' AND scheduled_at <=
+-- NOW(), already running on its own schedule with its own stale-guard
+-- and failure handling) picks it up from there, so no new publish-path
+-- code is needed.
+ALTER TABLE workspaces ADD COLUMN news_auto_blog_publish TINYINT(1) NOT NULL DEFAULT 0;

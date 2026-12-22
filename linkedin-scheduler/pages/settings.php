@@ -195,8 +195,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $region = array_key_exists($region, NEWS_REGION_PRESETS) ? $region : null;
         $blogEnabled = !empty($_POST['news_auto_blog_enabled']) ? 1 : 0;
         $blogPerDay = max(1, min(5, (int) ($_POST['news_blog_drafts_per_day'] ?? 1)));
-        db()->prepare('UPDATE workspaces SET news_auto_enabled = ?, news_drafts_per_day = ?, news_region = ?, news_auto_blog_enabled = ?, news_blog_drafts_per_day = ? WHERE id = ?')
-            ->execute([$enabled, $perDay, $region, $blogEnabled, $blogPerDay, $workspaceId]);
+        $blogAutoPublish = !empty($_POST['news_auto_blog_publish']) ? 1 : 0;
+        db()->prepare('UPDATE workspaces SET news_auto_enabled = ?, news_drafts_per_day = ?, news_region = ?, news_auto_blog_enabled = ?, news_blog_drafts_per_day = ?, news_auto_blog_publish = ? WHERE id = ?')
+            ->execute([$enabled, $perDay, $region, $blogEnabled, $blogPerDay, $blogAutoPublish, $workspaceId]);
         flash('success', 'News auto-content settings saved.');
         redirect('pages/settings.php');
     }
@@ -705,6 +706,7 @@ $newsSettings = [
     'news_region'               => $workspace['news_region'] ?? null,
     'news_auto_blog_enabled'   => $workspace['news_auto_blog_enabled'] ?? 0,
     'news_blog_drafts_per_day' => $workspace['news_blog_drafts_per_day'] ?? 1,
+    'news_auto_blog_publish'   => $workspace['news_auto_blog_publish'] ?? 0,
 ];
 $sitemapLinks = fetch_sitemap_links($workspaceId);
 $brandPalettes = fetch_brand_palettes($userId);
@@ -1424,7 +1426,7 @@ require __DIR__ . '/../includes/layout_top.php';
     <?php if (module_enabled('blog_studio')): ?>
     <label class="checkbox-row" style="margin-top:12px;">
       <input type="checkbox" name="news_auto_blog_enabled" value="1" <?= !empty($newsSettings['news_auto_blog_enabled']) ? 'checked' : '' ?>>
-      Also auto-draft a <a href="<?= h(app_path('pages/blog_studio.php')) ?>">Blog Studio</a> post daily <span class="muted">(independent of the LinkedIn toggle above — same daily cron, same "review before anything goes out" rule: this only ever creates a Draft, never schedules or publishes it. You still need to open it, add any Grav taxonomy fields, and Publish/Schedule yourself.)</span>
+      Also auto-draft a <a href="<?= h(app_path('pages/blog_studio.php')) ?>">Blog Studio</a> post daily <span class="muted">(independent of the LinkedIn toggle above — same daily cron. By default this only ever creates a Draft; turn on auto-publish below to skip review entirely.)</span>
     </label>
     <label>Blog drafts per day
       <select name="news_blog_drafts_per_day">
@@ -1432,6 +1434,10 @@ require __DIR__ . '/../includes/layout_top.php';
           <option value="<?= $n ?>"<?= (int) $newsSettings['news_blog_drafts_per_day'] === $n ? ' selected' : '' ?>><?= $n ?></option>
         <?php endfor; ?>
       </select>
+    </label>
+    <label class="checkbox-row" style="margin-top:8px;">
+      <input type="checkbox" name="news_auto_blog_publish" value="1" <?= !empty($newsSettings['news_auto_blog_publish']) ? 'checked' : '' ?>>
+      <strong>Auto-publish</strong> each day's blog draft immediately <span class="muted">(off by default — every draft goes straight live to whichever of WordPress/Jekyll/Grav is connected for this workspace, with no review step at all. Only turn this on once you trust the output unreviewed. Requires a publish target actually connected below — an unconnected workspace will just mark each attempt failed.)</span>
     </label>
     <?php endif; ?>
     <button type="submit" class="btn-secondary">Save News Settings</button>

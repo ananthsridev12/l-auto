@@ -19,6 +19,20 @@ require_once __DIR__ . '/social_publish.php';
 // handles (an immediate plain-text LinkedIn post) fatals.
 require_once __DIR__ . '/linkedin_api.php';
 require_once __DIR__ . '/zip_import.php'; // MAX_SLIDES_PER_CAMPAIGN
+// Blog Studio tools — same require order pages/blog_studio.php itself
+// uses, since several of these files assume their own dependencies
+// were already loaded by the caller rather than self-requiring them.
+require_once __DIR__ . '/ai_generate.php';
+require_once __DIR__ . '/embeddings.php';
+require_once __DIR__ . '/content_memory.php';
+require_once __DIR__ . '/blog_posts.php';
+require_once __DIR__ . '/blog_generate.php';
+require_once __DIR__ . '/sitemap.php'; // fetch_sitemap_links(), used by blog_internal_link_candidates()
+require_once __DIR__ . '/wordpress_api.php';
+require_once __DIR__ . '/jekyll_api.php';
+require_once __DIR__ . '/grav_api.php';
+require_once __DIR__ . '/collections.php';
+require_once __DIR__ . '/link_tracking.php';
 
 class McpToolError extends RuntimeException
 {
@@ -627,6 +641,318 @@ function mcp_tool_upload_media(array $args, int $userId): array
     ];
 }
 
+// --- Blog Studio ----------------------------------------------------
+
+function mcp_require_blog_post(int $postId, int $userId): array
+{
+    $post = fetch_blog_post($userId, $postId);
+    if (!$post) {
+        throw new McpToolError('Blog post not found. Use list_blog_posts to look up a valid blog_post_id.');
+    }
+    return $post;
+}
+
+function mcp_tool_list_blog_posts(array $args, int $userId): array
+{
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    $status = is_string($args['status'] ?? null) ? $args['status'] : null;
+    if ($status !== null && !in_array($status, ['draft', 'scheduled', 'published', 'unpublished', 'failed'], true)) {
+        throw new McpToolError('status must be one of: draft, scheduled, published, unpublished, failed.');
+    }
+    return ['blog_posts' => $workspaceId ? fetch_blog_posts($userId, $workspaceId, $status) : []];
+}
+
+function mcp_tool_get_blog_post(array $args, int $userId): array
+{
+    return mcp_require_blog_post(mcp_require_blog_post_id($args), $userId);
+}
+
+function mcp_require_blog_post_id(array $args): int
+{
+    $id = (int) ($args['blog_post_id'] ?? 0);
+    if ($id <= 0) {
+        throw new McpToolError('"blog_post_id" is required.');
+    }
+    return $id;
+}
+
+// Always a draft — mirrors create_post's own image/video/link rule:
+// anything headed for a public blog needs a human look before it goes
+// out. Reuses the exact pillar-default-resolution shape
+// news_generate_blog_draft() uses (includes/news_fetch.php), just
+// without a news item behind it. publish_blog_post/schedule_blog_post
+// are separate, deliberate follow-up calls — never chained
+// automatically from here.
+function mcp_tool_generate_blog_post(array $args, int $userId): array
+{
+    $topicTitle = mcp_require_string($args, 'topic');
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    if (!$workspaceId) {
+        throw new McpToolError('No workspace found for this account.');
+    }
+    $aiConfig = resolve_ai_config($userId);
+    if (!ai_configured($aiConfig)) {
+        throw new McpToolError('Add an AI provider key in Settings before generating a blog post.');
+    }
+
+    $pillarId = isset($args['content_pillar_id']) ? (int) $args['content_pillar_id'] : null;
+    $pillar = $pillarId ? fetch_content_pillar($userId, $pillarId) : null;
+    if ($pillarId && !$pillar) {
+        throw new McpToolError('content_pillar_id not found. Use list_content_pillars to look up a valid id.');
+    }
+    $collectionId = isset($args['collection_id']) ? (int) $args['collection_id'] : null;
+    if ($collectionId && !fetch_content_collection($userId, $collectionId)) {
+        throw new McpToolError('collection_id not found. Use list_collections to look up a valid id.');
+    }
+
+    $contentType = (string) ($args['content_type'] ?? '') ?: (($pillar['blog_content_type'] ?? '') ?: BLOG_CONTENT_TYPE_DEFAULT);
+    if (!array_key_exists($contentType, BLOG_CONTENT_TYPES)) {
+        $contentType = BLOG_CONTENT_TYPE_DEFAULT;
+    }
+    $length = (string) ($args['length'] ?? '') ?: (($pillar['blog_length'] ?? '') ?: BLOG_LENGTH_DEFAULT);
+    if (!array_key_exists($length, BLOG_LENGTH_PRESETS)) {
+        $length = BLOG_LENGTH_DEFAULT;
+    }
+    $freshContext = array_key_exists('fresh_context', $args) ? !empty($args['fresh_context']) : !empty($pillar['blog_fresh_context'] ?? false);
+
+    $workspace = fetch_workspace($userId, $workspaceId);
+    $genWorkspace = $freshContext ? null : $workspace;
+    $relatedMemory = $freshContext ? [] : content_memory_related_for_topic($workspaceId, $topicTitle, $aiConfig, 'blog');
+    $existingPosts = blog_internal_link_candidates($userId, $workspaceId);
+
+    $creative = generate_blog_post_via_ai(['title' => $topicTitle, 'length' => $length], $aiConfig, $genWorkspace, $relatedMemory, null, $existingPosts, BLOG_MODE_ORIGINAL, false, [], $contentType);
+    $gravCategory = ($pillar['grav_category'] ?? '') ?: null;
+    $blogPostId = create_blog_post($userId, $workspaceId, $creative, null, $pillarId, $contentType, $collectionId, $gravCategory);
+    if (!$freshContext) {
+        save_blog_content_memory($workspaceId, $blogPostId, $creative['title'] . ' ' . $creative['meta_description'], $creative['title'], $aiConfig);
+    }
+
+    return [
+        'blog_post_id'      => $blogPostId,
+        'status'            => 'draft',
+        'title'             => $creative['title'],
+        'slug'              => $creative['slug'],
+        'meta_description'  => $creative['meta_description'],
+        'word_count'        => str_word_count(strip_tags($creative['content_html'])),
+        'message'           => 'Saved as a draft, not published. Show the user the title/content before calling publish_blog_post or schedule_blog_post — never publish a generated post without that confirmation.',
+    ];
+}
+
+function mcp_tool_update_blog_post(array $args, int $userId): array
+{
+    $postId = mcp_require_blog_post_id($args);
+    mcp_require_blog_post($postId, $userId);
+    $fields = [];
+    foreach (['title', 'slug', 'meta_description', 'keywords', 'content_html', 'grav_category', 'grav_service', 'grav_industry'] as $key) {
+        if (array_key_exists($key, $args) && is_string($args[$key])) {
+            $fields[$key] = $key === 'slug' ? blog_slugify($args[$key]) : $args[$key];
+        }
+    }
+    if (array_key_exists('content_pillar_id', $args)) {
+        $pillarId = (int) $args['content_pillar_id'] ?: null;
+        $fields['content_pillar_id'] = ($pillarId !== null && fetch_content_pillar($userId, $pillarId)) ? $pillarId : null;
+    }
+    if (array_key_exists('collection_id', $args)) {
+        $collectionId = (int) $args['collection_id'] ?: null;
+        $fields['collection_id'] = ($collectionId !== null && fetch_content_collection($userId, $collectionId)) ? $collectionId : null;
+    }
+    if ($fields) {
+        update_blog_post($userId, $postId, $fields);
+    }
+    return mcp_require_blog_post($postId, $userId);
+}
+
+// Publishes live, right now — no confirmation gate inside this
+// function itself (same as post_now for LinkedIn). The caller is
+// responsible for only calling this after the user has reviewed the
+// post; see mcp_instructions().
+function mcp_tool_publish_blog_post(array $args, int $userId): array
+{
+    $postId = mcp_require_blog_post_id($args);
+    $post = mcp_require_blog_post($postId, $userId);
+    if ($post['status'] === 'published') {
+        throw new McpToolError('This post has already been published.');
+    }
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    $workspace = fetch_workspace($userId, $workspaceId);
+    $target = blog_resolve_publish_target($workspace, $post);
+    // A soft result, not a thrown McpToolError — same convention
+    // post_now uses for a failed LinkedIn publish: a failure to
+    // actually publish is a normal, expected outcome the caller should
+    // relay honestly to the user, not a tool-usage mistake.
+    if ($target === null) {
+        $error = 'No WordPress, Jekyll, or Grav connection configured for this workspace — connect one in Settings first.';
+        mark_blog_post_failed($postId, $error);
+        return ['blog_post_id' => $postId, 'published' => false, 'target' => null, 'url' => null, 'error' => $error];
+    }
+    if ($target === 'grav') {
+        $pillar = $post['content_pillar_id'] ? fetch_content_pillar($userId, (int) $post['content_pillar_id']) : null;
+        $result = grav_publish_post($workspace, $post, $pillar);
+    } else {
+        $publishers = ['wordpress' => 'wordpress_publish_post', 'jekyll' => 'jekyll_publish_post'];
+        $result = $publishers[$target]($workspace, $post);
+    }
+    if ($result['success']) {
+        mark_blog_post_published($postId, $result['external_post_id'], $result['external_url'] ?? null, $target);
+        return ['blog_post_id' => $postId, 'published' => true, 'target' => $target, 'url' => $result['external_url'] ?? null, 'error' => null];
+    }
+    mark_blog_post_failed($postId, $result['error']);
+    return ['blog_post_id' => $postId, 'published' => false, 'target' => $target, 'url' => null, 'error' => $result['error']];
+}
+
+// Schedules rather than publishing immediately — cron/auto_publish_blog.php
+// (already running independently of this app's request cycle) picks it
+// up once due, same two-step pattern as update_post's scheduled_date
+// for a LinkedIn image/video/link post.
+function mcp_tool_schedule_blog_post(array $args, int $userId): array
+{
+    $postId = mcp_require_blog_post_id($args);
+    mcp_require_blog_post($postId, $userId);
+    $scheduledAt = mcp_resolve_scheduled_at($args);
+    if ($scheduledAt === null) {
+        throw new McpToolError('"scheduled_date" is required.');
+    }
+    set_blog_post_schedule($userId, $postId, $scheduledAt);
+    return mcp_require_blog_post($postId, $userId);
+}
+
+function mcp_tool_delete_blog_post(array $args, int $userId): array
+{
+    $postId = mcp_require_blog_post_id($args);
+    $post = mcp_require_blog_post($postId, $userId);
+    if ($post['status'] === 'published') {
+        throw new McpToolError('This post has already been published and can no longer be deleted here.');
+    }
+    delete_blog_post($userId, $postId);
+    return ['blog_post_id' => $postId, 'deleted' => true];
+}
+
+// --- Content Pillars (create) ----------------------------------------
+
+// Upsert-by-name, same convention pages/knowledge.php's own pillar form
+// uses (ON DUPLICATE KEY UPDATE) — calling this again with a name that
+// already exists updates it rather than erroring or duplicating.
+function mcp_tool_create_content_pillar(array $args, int $userId): array
+{
+    $name = mcp_require_string($args, 'name');
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    $blogContentType = (string) ($args['blog_content_type'] ?? '');
+    $blogContentType = array_key_exists($blogContentType, BLOG_CONTENT_TYPES) ? $blogContentType : null;
+    $blogLength = (string) ($args['blog_length'] ?? '');
+    $blogLength = array_key_exists($blogLength, BLOG_LENGTH_PRESETS) ? $blogLength : null;
+    // category is a NOT NULL enum('company','personal') with no
+    // meaningful empty value — defaults to 'company', same default the
+    // column itself declares.
+    $category = (string) ($args['category'] ?? '');
+    $category = in_array($category, ['company', 'personal'], true) ? $category : 'company';
+
+    $stmt = db()->prepare(
+        'INSERT INTO content_pillars (user_id, workspace_id, name, description, category, blog_content_type, blog_length, blog_fresh_context)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE description = VALUES(description), category = VALUES(category), blog_content_type = VALUES(blog_content_type), blog_length = VALUES(blog_length), blog_fresh_context = VALUES(blog_fresh_context), workspace_id = VALUES(workspace_id)'
+    );
+    $stmt->execute([
+        $userId, $workspaceId, mb_substr($name, 0, 255),
+        is_string($args['description'] ?? null) ? $args['description'] : null,
+        $category,
+        $blogContentType, $blogLength,
+        !empty($args['blog_fresh_context']) ? 1 : 0,
+    ]);
+    $id = (int) db()->lastInsertId();
+    // lastInsertId() is 0 on the UPDATE branch of an upsert — look the
+    // row up by name instead when that happens.
+    if ($id === 0) {
+        $lookup = db()->prepare('SELECT id FROM content_pillars WHERE name = ? AND (workspace_id = ? OR (user_id = ? AND workspace_id IS NULL))');
+        $lookup->execute([$name, $workspaceId, $userId]);
+        $id = (int) $lookup->fetchColumn();
+    }
+    return fetch_content_pillar($userId, $id) ?? ['name' => $name, 'saved' => true];
+}
+
+// --- Collections ------------------------------------------------------
+
+function mcp_tool_list_collections(array $args, int $userId): array
+{
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    return ['collections' => fetch_content_collections($userId, $workspaceId)];
+}
+
+function mcp_tool_create_collection(array $args, int $userId): array
+{
+    $name = mcp_require_string($args, 'name');
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    add_content_collection($userId, $workspaceId, $name, is_string($args['description'] ?? null) ? $args['description'] : '');
+    $stmt = db()->prepare('SELECT * FROM content_collections WHERE name = ? AND (workspace_id = ? OR (user_id = ? AND workspace_id IS NULL))');
+    $stmt->execute([trim($name), $workspaceId, $userId]);
+    return $stmt->fetch() ?: ['name' => $name, 'saved' => true];
+}
+
+// --- Link Tracking ------------------------------------------------------
+
+// The one real, measurable signal this app has for "did people click
+// through" — see includes/link_tracking.php's own doc comment on why
+// native LinkedIn post analytics don't exist for a personal profile.
+function mcp_tool_list_tracked_links(array $args, int $userId): array
+{
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    $links = fetch_tracked_links($userId, $workspaceId);
+    foreach ($links as &$link) {
+        $link['short_url'] = tracked_link_url($link['slug']);
+    }
+    return ['tracked_links' => $links];
+}
+
+function mcp_tool_create_tracked_link(array $args, int $userId): array
+{
+    $targetUrl = mcp_require_string($args, 'target_url');
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    try {
+        $link = create_tracked_link($userId, $workspaceId, $targetUrl, is_string($args['label'] ?? null) ? $args['label'] : '');
+    } catch (InvalidArgumentException|RuntimeException $e) {
+        throw new McpToolError($e->getMessage());
+    }
+    $link['short_url'] = tracked_link_url($link['slug']);
+    return $link;
+}
+
+// --- Blog automation settings -----------------------------------------
+
+function mcp_tool_get_blog_automation_settings(array $args, int $userId): array
+{
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    $workspace = $workspaceId ? fetch_workspace($userId, $workspaceId) : null;
+    return [
+        'auto_draft_enabled'     => (bool) ($workspace['news_auto_blog_enabled'] ?? false),
+        'drafts_per_day'         => (int) ($workspace['news_blog_drafts_per_day'] ?? 1),
+        'auto_publish_enabled'   => (bool) ($workspace['news_auto_blog_publish'] ?? false),
+    ];
+}
+
+// Easiest possible way to turn on "write a blog post from fresh news
+// headlines every day" — a plain chat instruction instead of visiting
+// Settings. auto_publish defaults OFF and is a deliberate, separate
+// opt-in even when auto-drafting is turned on in the same call — an
+// unreviewed AI post going live on its own is a real content-risk
+// decision, not something that should follow implicitly from "turn on
+// auto-blog." See migrations/0033_auto_blog_publish.sql.
+function mcp_tool_set_blog_automation_settings(array $args, int $userId): array
+{
+    $workspaceId = mcp_resolve_workspace_id($userId);
+    if (!$workspaceId) {
+        throw new McpToolError('No workspace found for this account.');
+    }
+    $current = fetch_workspace($userId, $workspaceId);
+    $autoDraft = array_key_exists('auto_draft_enabled', $args) ? (bool) $args['auto_draft_enabled'] : (bool) $current['news_auto_blog_enabled'];
+    $perDay = array_key_exists('drafts_per_day', $args) ? max(1, min(5, (int) $args['drafts_per_day'])) : (int) $current['news_blog_drafts_per_day'];
+    $autoPublish = array_key_exists('auto_publish_enabled', $args) ? (bool) $args['auto_publish_enabled'] : (bool) $current['news_auto_blog_publish'];
+    if ($autoPublish && !$autoDraft) {
+        throw new McpToolError('auto_publish_enabled requires auto_draft_enabled to also be true — there would be nothing to publish otherwise.');
+    }
+    db()->prepare('UPDATE workspaces SET news_auto_blog_enabled = ?, news_blog_drafts_per_day = ?, news_auto_blog_publish = ? WHERE id = ?')
+        ->execute([$autoDraft ? 1 : 0, $perDay, $autoPublish ? 1 : 0, $workspaceId]);
+    return mcp_tool_get_blog_automation_settings($args, $userId);
+}
+
 // --- registry -----------------------------------------------------
 
 function mcp_tool_registry(): array
@@ -745,6 +1071,174 @@ function mcp_tool_registry(): array
                 'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => false, 'openWorldHint' => false],
             ],
             'handler' => 'mcp_tool_upload_media',
+        ],
+        'list_blog_posts' => [
+            'definition' => [
+                'name' => 'list_blog_posts', 'title' => 'List blog posts',
+                'description' => 'Lists this user\'s Blog Studio posts (draft, scheduled, published, unpublished, failed), most recently updated first. Optionally filter by status.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'status' => ['type' => 'string', 'enum' => ['draft', 'scheduled', 'published', 'unpublished', 'failed']],
+                ]],
+                'annotations' => ['readOnlyHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_list_blog_posts',
+        ],
+        'get_blog_post' => [
+            'definition' => [
+                'name' => 'get_blog_post', 'title' => 'Get a blog post',
+                'description' => 'Fetches one Blog Studio post by id, with full details including content_html.',
+                'inputSchema' => ['type' => 'object', 'properties' => ['blog_post_id' => ['type' => 'integer']], 'required' => ['blog_post_id']],
+                'annotations' => ['readOnlyHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_get_blog_post',
+        ],
+        'generate_blog_post' => [
+            'definition' => [
+                'name' => 'generate_blog_post', 'title' => 'Generate a blog post',
+                'description' => 'Writes a full blog post (title, meta description, keywords, HTML body) from a topic using the account\'s configured AI provider, and saves it as a draft — never published or scheduled by this call. Requires an AI provider key set in Settings. Show the user the result and only call publish_blog_post/schedule_blog_post after they confirm it looks right.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'topic'              => ['type' => 'string', 'description' => 'What to write about.'],
+                    'content_pillar_id'  => ['type' => 'integer', 'description' => 'A Content Pillar (from list_content_pillars) to inherit content_type/length/fresh_context/Grav category defaults from, if not overridden below.'],
+                    'collection_id'      => ['type' => 'integer', 'description' => 'A Collection (from list_collections) to file this post under.'],
+                    'content_type'       => ['type' => 'string', 'description' => 'One of this app\'s blog content-type presets (e.g. "analysis", "how_to", "opinion"). Defaults to the pillar\'s own default, or "analysis".'],
+                    'length'             => ['type' => 'string', 'description' => 'One of this app\'s length presets (e.g. "w500", "w1000", "w2000"). Defaults to the pillar\'s own default, or "w1000".'],
+                    'fresh_context'      => ['type' => 'boolean', 'description' => 'true skips this workspace\'s brand voice/Memory & Context entirely for a generic, standalone post. Defaults to the pillar\'s own setting, or false.'],
+                ], 'required' => ['topic']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => false, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_generate_blog_post',
+        ],
+        'update_blog_post' => [
+            'definition' => [
+                'name' => 'update_blog_post', 'title' => 'Update a blog post',
+                'description' => 'Partially updates a draft/scheduled/unpublished blog post\'s fields. Only the fields passed are changed.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'blog_post_id'      => ['type' => 'integer'],
+                    'title'             => ['type' => 'string'],
+                    'slug'              => ['type' => 'string'],
+                    'meta_description'  => ['type' => 'string'],
+                    'keywords'          => ['type' => 'string'],
+                    'content_html'      => ['type' => 'string'],
+                    'content_pillar_id' => ['type' => 'integer'],
+                    'collection_id'     => ['type' => 'integer'],
+                    'grav_category'     => ['type' => 'string'],
+                    'grav_service'      => ['type' => 'string'],
+                    'grav_industry'     => ['type' => 'string'],
+                ], 'required' => ['blog_post_id']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_update_blog_post',
+        ],
+        'publish_blog_post' => [
+            'definition' => [
+                'name' => 'publish_blog_post', 'title' => 'Publish a blog post now',
+                'description' => 'Publishes a draft/scheduled/unpublished blog post immediately to whichever of WordPress/Jekyll/Grav is connected for this workspace. Only call this after the user has reviewed the post\'s title/content and explicitly confirmed — same rule as post_now for an image/video/link LinkedIn post.',
+                'inputSchema' => ['type' => 'object', 'properties' => ['blog_post_id' => ['type' => 'integer']], 'required' => ['blog_post_id']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => true, 'idempotentHint' => false, 'openWorldHint' => true],
+            ],
+            'handler' => 'mcp_tool_publish_blog_post',
+        ],
+        'schedule_blog_post' => [
+            'definition' => [
+                'name' => 'schedule_blog_post', 'title' => 'Schedule a blog post',
+                'description' => 'Schedules a blog post to auto-publish at a future date/time instead of publishing it immediately — same "review first" expectation as publish_blog_post. A background job publishes it once due.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'blog_post_id'   => ['type' => 'integer'],
+                    'scheduled_date' => ['type' => 'string', 'description' => 'YYYY-MM-DD.'],
+                    'scheduled_time' => ['type' => 'string', 'description' => '24-hour HH:MM, e.g. "09:00". Defaults to "09:00".'],
+                ], 'required' => ['blog_post_id', 'scheduled_date']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_schedule_blog_post',
+        ],
+        'delete_blog_post' => [
+            'definition' => [
+                'name' => 'delete_blog_post', 'title' => 'Delete a blog post',
+                'description' => 'Permanently deletes a draft/scheduled blog post that has not been published yet. Always confirm with the user first.',
+                'inputSchema' => ['type' => 'object', 'properties' => ['blog_post_id' => ['type' => 'integer']], 'required' => ['blog_post_id']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_delete_blog_post',
+        ],
+        'create_content_pillar' => [
+            'definition' => [
+                'name' => 'create_content_pillar', 'title' => 'Create a content pillar',
+                'description' => 'Creates (or updates, if the name already exists) a Content Pillar — a knowledge-base category used to guide content and, for Blog Studio, set per-pillar auto-generation defaults.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'name'                => ['type' => 'string'],
+                    'description'         => ['type' => 'string'],
+                    'category'            => ['type' => 'string', 'enum' => ['company', 'personal'], 'description' => 'Defaults to "company".'],
+                    'blog_content_type'   => ['type' => 'string', 'description' => 'Default content_type for blog posts generated from this pillar.'],
+                    'blog_length'         => ['type' => 'string', 'description' => 'Default length preset for blog posts generated from this pillar.'],
+                    'blog_fresh_context'  => ['type' => 'boolean', 'description' => 'Default fresh_context setting for blog posts generated from this pillar.'],
+                ], 'required' => ['name']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_create_content_pillar',
+        ],
+        'list_collections' => [
+            'definition' => [
+                'name' => 'list_collections', 'title' => 'List content collections',
+                'description' => 'Lists this user\'s Content Collections — named groups of related LinkedIn/blog posts.',
+                'inputSchema' => ['type' => 'object', 'properties' => (object) []],
+                'annotations' => ['readOnlyHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_list_collections',
+        ],
+        'create_collection' => [
+            'definition' => [
+                'name' => 'create_collection', 'title' => 'Create a content collection',
+                'description' => 'Creates (or reactivates, if the name already exists) a Content Collection to group related posts under, e.g. a product launch or a themed content week.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'name'        => ['type' => 'string'],
+                    'description' => ['type' => 'string'],
+                ], 'required' => ['name']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_create_collection',
+        ],
+        'list_tracked_links' => [
+            'definition' => [
+                'name' => 'list_tracked_links', 'title' => 'List tracked links',
+                'description' => 'Lists this user\'s short tracked links with their real click counts — the one actual engagement signal this app can measure on its own, since neither LinkedIn nor any other platform gives back post-level analytics through this app\'s API access.',
+                'inputSchema' => ['type' => 'object', 'properties' => (object) []],
+                'annotations' => ['readOnlyHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_list_tracked_links',
+        ],
+        'create_tracked_link' => [
+            'definition' => [
+                'name' => 'create_tracked_link', 'title' => 'Create a tracked link',
+                'description' => 'Creates a short redirect link for a destination URL so its clicks can be counted. Paste the returned short_url into a post caption or blog post instead of the raw URL.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'target_url' => ['type' => 'string', 'description' => 'The full http(s) destination URL.'],
+                    'label'      => ['type' => 'string', 'description' => 'Optional note for your own reference.'],
+                ], 'required' => ['target_url']],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => false, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_create_tracked_link',
+        ],
+        'get_blog_automation_settings' => [
+            'definition' => [
+                'name' => 'get_blog_automation_settings', 'title' => 'Get blog automation settings',
+                'description' => 'Reads this workspace\'s auto-blog settings: whether the daily News Studio -> Blog Studio draft generator is on, how many drafts/day, and whether it auto-publishes each draft with no review (off by default).',
+                'inputSchema' => ['type' => 'object', 'properties' => (object) []],
+                'annotations' => ['readOnlyHint' => true, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_get_blog_automation_settings',
+        ],
+        'set_blog_automation_settings' => [
+            'definition' => [
+                'name' => 'set_blog_automation_settings', 'title' => 'Set blog automation settings',
+                'description' => 'Turns the daily auto-blog draft generator on/off and sets its drafts-per-day cap. auto_publish_enabled is a separate, deliberate opt-in (requires auto_draft_enabled too) that skips human review entirely and publishes each day\'s draft live the moment it\'s generated — make sure the user actually wants that, not just "turn on auto-blog," before setting it true.',
+                'inputSchema' => ['type' => 'object', 'properties' => [
+                    'auto_draft_enabled'   => ['type' => 'boolean'],
+                    'drafts_per_day'       => ['type' => 'integer', 'description' => '1-5.'],
+                    'auto_publish_enabled' => ['type' => 'boolean', 'description' => 'Off by default. Requires a WordPress/Jekyll/Grav connection for this workspace, or every attempt just fails.'],
+                ]],
+                'annotations' => ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => false],
+            ],
+            'handler' => 'mcp_tool_set_blog_automation_settings',
         ],
     ];
 }

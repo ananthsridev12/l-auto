@@ -76,7 +76,31 @@ function mcp_instructions(): string
         . "(different captions, a retry, scheduling it twice) rather than resending its bytes each "
         . "time, call `upload_media` once first — it takes the same kind of data URI as image_base64/"
         . "video_base64 and returns a `media_url` you can then pass as an image_urls entry or as "
-        . "video_url on any later create_post call.";
+        . "video_url on any later create_post call.\n\n"
+        . "Blog Studio: `generate_blog_post` writes a full post (title, meta description, HTML body) "
+        . "from a topic and ALWAYS saves it as a draft — exactly like an image/video LinkedIn post, "
+        . "this is a hard rule, not conditional. Show the user the result and only call "
+        . "`publish_blog_post` (goes live immediately on whichever of WordPress/Jekyll/Grav is "
+        . "connected) or `schedule_blog_post` (publishes later via a background job) once they "
+        . "explicitly confirm it looks right — never call either without that confirmation. Use "
+        . "`list_blog_posts`/`get_blog_post` to look up a real `blog_post_id` first, same as LinkedIn "
+        . "posts. `create_content_pillar` and `create_collection` manage Knowledge Hub categories and "
+        . "groupings an AI-generated post can be filed under.\n\n"
+        . "`get_blog_automation_settings`/`set_blog_automation_settings` control the daily News "
+        . "Studio -> Blog Studio draft generator. `auto_draft_enabled` just turns on daily drafting "
+        . "for review, same safety as everything else here. `auto_publish_enabled` is a SEPARATE, "
+        . "much bigger step — it skips human review entirely and pushes each day's AI-written post "
+        . "straight to the live site the moment it's generated. Never turn `auto_publish_enabled` on "
+        . "just because the user said \"enable auto blog posting\" — that phrase on its own means "
+        . "`auto_draft_enabled` only. Only set `auto_publish_enabled` true when the user explicitly "
+        . "says they want it to publish automatically with no review step, and make sure they "
+        . "understand that means unreviewed AI content goes live on its own.\n\n"
+        . "Neither LinkedIn nor any other platform gives this app real post-level analytics (views, "
+        . "likes, impressions) through its API — that's a platform restriction, not something this "
+        . "server can work around. `list_tracked_links`/`create_tracked_link` are the one real, "
+        . "measurable signal available: a short link whose clicks are actually counted. Never "
+        . "fabricate or guess at engagement numbers for a post; if asked for analytics, offer tracked "
+        . "links or say plainly that native analytics aren't available.";
 }
 
 function mcp_handle_initialize(array $params): array
