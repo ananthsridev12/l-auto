@@ -3,17 +3,6 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Lets the file chooser offer "take a photo" when uploading a
-         creative in New Post/the "Upload for AI" page; required=false
-         so the app still installs on a device/emulator with no camera,
-         it just won't offer that option. -->
-    <uses-permission android:name="android.permission.CAMERA" />
-    <uses-feature android:name="android.hardware.camera" android:required="false" />
-    <!-- Only needed on API 26-28 for DownloadManager to write to the
-         public Downloads folder — scoped storage (API 29+) handles this
-         automatically with no permission required. -->
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
 
     <application
         android:allowBackup="true"
@@ -33,20 +22,25 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
 
-        <!-- Backs the camera-capture option in the upload file chooser
-             — WebView's onShowFileChooser hands the OS a content:// URI
-             via this provider rather than a raw file:// path, which
-             target Android versions require. -->
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/file_paths" />
-        </provider>
+            <!-- OAuth redirect back from the browser/Custom Tab after
+                 login+consent — must exactly match
+                 BuildConfig.OAUTH_REDIRECT_URI and
+                 includes/oauth_server.php's OAUTH_NATIVE_APP_SCHEME
+                 allowlist entry. singleTask above + this activity
+                 handling the resulting intent in onNewIntent (rather
+                 than a separate callback Activity) keeps a single back
+                 stack instead of spawning a second task on return from
+                 the browser. -->
+            <intent-filter android:autoVerify="false">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="com.easi7.postpilot"
+                    android:host="oauth"
+                    android:path="/callback" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

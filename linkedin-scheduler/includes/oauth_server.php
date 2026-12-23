@@ -103,6 +103,17 @@ function oauth_find_client(string $clientId): ?array
     return $client;
 }
 
+// A fixed allowlist of one custom URI scheme, for the native Android
+// app's own OAuth redirect (RFC 8252 "OAuth 2.0 for Native Apps") —
+// android/app/src/main/AndroidManifest.xml registers an intent-filter
+// for exactly this scheme. Deliberately NOT "any custom scheme is
+// fine": that would let a malicious third-party client register a
+// redirect_uri under a scheme another app on the user's device also
+// claims, intercepting the authorization code. This checks for our
+// own app's scheme specifically, same as the https/localhost checks
+// below are specific rather than "any host".
+const OAUTH_NATIVE_APP_SCHEME = 'com.easi7.postpilot';
+
 function oauth_redirect_uri_allowed(string $uri): bool
 {
     $parts = parse_url($uri);
@@ -113,6 +124,9 @@ function oauth_redirect_uri_allowed(string $uri): bool
         return true;
     }
     if ($parts['scheme'] === 'http' && in_array($parts['host'], ['localhost', '127.0.0.1'], true)) {
+        return true;
+    }
+    if ($parts['scheme'] === OAUTH_NATIVE_APP_SCHEME) {
         return true;
     }
     return false;

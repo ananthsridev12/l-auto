@@ -1,19 +1,58 @@
 # PostPilot Android app
 
-A thin native wrapper around the live web app
-(`https://postpilot.easi7.in`) in a WebView — every feature here is
-whatever the web app currently has, since it's the same site rendered
-in an app shell rather than a separately maintained native
-reimplementation. The native-only parts are: persistent login
-(cookies), file upload support for New Post / the "Upload for AI" page
-(`<input type="file">` does nothing in a WebView without it), file
-downloads, and back-button navigation.
+A **native** Android app (Jetpack Compose UI, Kotlin) — not a WebView
+wrapper. It talks to the same OAuth 2.1+PKCE server and `/mcp`
+JSON-RPC API built for the Claude/ChatGPT connector
+(`includes/oauth_server.php`, `includes/mcp_server.php`,
+`includes/mcp_tools.php`), rather than a separate REST API, since that
+surface already covers login and every core posting operation.
+
+## What's native today vs. not yet
+
+**Native now:** login (OAuth 2.1 + PKCE via Chrome Custom Tabs, RFC
+8252 "OAuth for Native Apps"), post list, create a post (any platform,
+caption + an optional single image), post detail (post now / delete /
+reschedule). All real Compose screens calling the real API — nothing
+here renders a web page.
+
+**Not built yet** (would need either a native screen added for an
+MCP tool that already exists, or new server-side API work first — see
+the project's own `mcp_tools.php` for what's already callable):
+Blog Studio, Content Pillars/Collections/Link Tracking (API exists,
+no screens yet), video posts, multi-image carousels, Content Calendar,
+News Studio, the full Knowledge Hub, Settings, Engagement. Each is a
+bounded, addable slice rather than a rewrite — most of the backend
+work for Blog Studio/Collections/Link Tracking is already done.
+
+## How the login flow works
+
+1. App registers itself with the server once per install (RFC 7591
+   Dynamic Client Registration, `token_endpoint_auth_method: "none"`
+   — a native app can't keep a client secret confidential, so there
+   isn't one to manage).
+2. Opens `/oauth/authorize` in a Chrome Custom Tab with a PKCE
+   `code_challenge` — the user logs in and approves in their own
+   browser context, not an in-app WebView (this is the RFC
+   8252-recommended approach: the server never has to trust this
+   app's own code with the user's password).
+3. The server redirects to `com.easi7.postpilot://oauth/callback?code=...`
+   — a custom URI scheme the app registers in its manifest as an
+   intent-filter, which Android routes back into the app.
+4. App exchanges the code + PKCE `code_verifier` for an access token
+   at `/oauth/token`, and stores it in `EncryptedSharedPreferences`
+   (Android Keystore-backed).
+5. Every subsequent screen just calls `/mcp` with
+   `Authorization: Bearer <token>` — no refresh token exists (the
+   server doesn't issue one), so this token is valid until the user
+   logs out in the app or revokes it from the website's Accounts page.
+
+`includes/oauth_server.php`'s redirect-URI allowlist had to be
+extended with one explicit, hardcoded entry
+(`OAUTH_NATIVE_APP_SCHEME = 'com.easi7.postpilot'`) for this — it
+previously only accepted `https://` or `http://localhost` redirects,
+which no native app's custom-scheme callback can ever be.
 
 ## Building
-
-This isn't meant to be built on every commit — see
-`.github/workflows/android-release.yml` for why and how the GitHub
-Actions build is gated. Locally, with the Android SDK installed:
 
 ```
 cd android
@@ -27,9 +66,13 @@ gradle assembleDebug -PappBaseUrl=http://10.0.2.2:8099
 ```
 
 (`10.0.2.2` is the Android emulator's address for your host machine's
-`localhost` — this only works on a *debug* build; see
+`localhost` — only works on a *debug* build; see
 `app/src/main/res/xml/network_security_config.xml` for why release
 builds can't do this.)
+
+This isn't meant to be built on every commit — see
+`.github/workflows/android-release.yml` for why and how the GitHub
+Actions build is gated (tag pushes or manual dispatch only).
 
 ## Setting up signing for the GitHub Actions build
 

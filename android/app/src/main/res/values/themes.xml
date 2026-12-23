@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Only used briefly as the window background before Compose's own
+     MaterialTheme (PostPilotTheme.kt) takes over in setContent{} — this
+     app has no View-system UI and intentionally doesn't depend on
+     AppCompat/Material Components, so this extends the platform's own
+     theme rather than Theme.MaterialComponents.* (which would need
+     that library added back just for this one unused-after-launch
+     reference). -->
 <resources>
-    <style name="Theme.PostPilot" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">@color/brand</item>
-        <item name="colorPrimaryDark">@color/brand_hover</item>
-        <item name="colorAccent">@color/brand</item>
+    <style name="Theme.PostPilot" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:statusBarColor">@color/brand</item>
         <item name="android:windowBackground">@color/white</item>
     </style>
