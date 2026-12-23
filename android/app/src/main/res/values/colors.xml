@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Matches linkedin-scheduler/assets/css/style.css's brand color
+     variables exactly, so the app icon and chrome use the same brand
+     purple as the web app itself rather than a new color. -->
+<resources>
+    <color name="brand">#5B4FE8</color>
+    <color name="brand_hover">#4438C7</color>
+    <color name="white">#FFFFFF</color>
+</resources>

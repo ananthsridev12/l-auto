@@ -6,3 +6,15 @@ linkedin-scheduler/config.php
 # User-uploaded slide images, written at runtime on the server.
 linkedin-scheduler/uploads/*
 !linkedin-scheduler/uploads/.htaccess
+
+# Android build — never commit build output, local machine config, or
+# the decoded signing keystore (that only ever exists transiently in
+# CI, written from the ANDROID_KEYSTORE_BASE64 secret — see
+# android/README.md).
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/release.keystore
+android/app/*.keystore
+android/app/*.jks
